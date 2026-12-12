@@ -1,0 +1,19 @@
+__pycache__/
+*.pyc
+.env
+.venv/
+venv/
+*.egg-info/
+.DS_Store
+
+# Personal data: everything the pipeline produces from your browsing history
+data/*
+!data/.gitkeep
+vector_db/
+
+# Local-only working notes and old code
+_pre_refactor/
+NOTES.md
+DESIGN.md
+EXPERIMENTS.md
+LANGFUSE.md

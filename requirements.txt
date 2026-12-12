@@ -1,0 +1,25 @@
+# Core
+python-dotenv>=1.0
+requests>=2.31
+trafilatura>=1.12
+chromadb>=0.5
+langchain-core>=0.3
+langchain-text-splitters>=0.3
+langchain-huggingface>=0.1
+sentence-transformers>=3.0
+pydantic>=2.7
+tenacity>=8.2
+numpy>=1.26
+tqdm>=4.66
+gradio>=4.44
+
+# LLM provider: the default (ollama) is installed here. For another provider,
+# also install its package:
+#   openai     pip install langchain-openai
+#   anthropic  pip install langchain-anthropic
+#   bedrock    pip install langchain-aws
+langchain-ollama>=0.2
+
+# Optional
+# truststore   # use the OS certificate store (corporate proxies with TLS inspection)
+# langfuse     # tracing, see README
