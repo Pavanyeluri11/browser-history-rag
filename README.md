@@ -10,6 +10,41 @@ browser history (SQLite) → filter → scrape → chunk → embed → ChromaDB 
 Everything runs locally except the chat model. With the default Ollama provider,
 nothing leaves your machine at all.
 
+## Business objective
+
+**The problem.** People who learn on the web read far more than they can keep
+track of. Weeks later they remember the idea but not where they read it. The
+tools they already have don't solve this:
+
+- Browser history search only matches page titles and URLs, not what the page said.
+- Bookmarks and read-later apps only help if you saved the page at the time, before
+  you knew you would need it.
+- A web search finds what is popular, not the page you actually read.
+
+So useful knowledge gets lost, and time goes into finding it again or redoing the
+research.
+
+**The objective.** Turn the browsing history you already have into a private,
+searchable knowledge base, so you can ask in plain language about something you
+read and get an answer drawn from that page, with a link back to it.
+
+**Who it is for.** Engineers, researchers, students and anyone else who does a lot
+of their learning in a browser and wants to find it again.
+
+**What success looks like:**
+
+| Goal | How the project meets it |
+|---|---|
+| No extra effort | Works from existing browser history. Nothing to bookmark, tag or save. |
+| Answers you can trust | Every answer cites the pages it came from, so you can check it in one click. |
+| Honest when it doesn't know | A question about something you never read is refused instead of answered with a guess. |
+| Private | Data stays on your machine. With a local model, nothing is sent anywhere. |
+| Cheap to run | Embeddings are local and free. Any LLM provider works, including a free local one. |
+| Measurable | A built-in evaluation suite measures retrieval and answer quality, so changes can be judged on numbers, not impressions. |
+
+**Out of scope.** It doesn't index pages behind a login, it doesn't replace web
+search for new information, and it isn't a multi-user or hosted service.
+
 ## Quick start
 
 ```bash
