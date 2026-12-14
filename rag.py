@@ -2,11 +2,14 @@
 
     python rag.py "what did I read about RAG recently?"
 
-    classify (regex, free) → rewrite (LLM) → retrieve x2 → rerank (LLM) → answer (LLM)
+    classify (regex, free) → rewrite (LLM) → retrieve x2 (hybrid: vector + BM25,
+    RRF-fused) → relevance gate → rerank (cross-encoder, local) → answer (LLM)
 
-Three LLM calls per question. Query classification is deliberately regex rather
-than a fourth call: it costs $0 and 0ms, and the LLM budget is better spent on
-jobs needing reasoning.
+Two LLM calls per question. Query classification is deliberately regex rather
+than a third call: it costs $0 and 0ms, and the LLM budget is better spent on
+jobs needing reasoning. Reranking is a local cross-encoder rather than a third
+call for the same reason — it is a (query, passage) scoring task a small
+purpose-built model does well, with no cost and no dependency on LLM_PROVIDER.
 """
 
 # ⚠ config MUST precede any LLM SDK import (botocore in particular). truststore has
@@ -20,21 +23,26 @@ from config import (  # noqa: E402
     REWRITE_MODEL_ID,
     RETRIEVAL_K,
     RERANK_TOP_K,
+    RRF_K,
+    CROSS_ENCODER_MODEL,
     MAX_MATCH_DISTANCE,
     HISTORY_TURNS,
 )
 
 import re
+import pickle
 import logging
+from pathlib import Path
 from datetime import datetime, timedelta, timezone
 
 from chromadb import PersistentClient
-from pydantic import BaseModel, Field
 from tenacity import retry, stop_after_attempt, wait_exponential
 from langchain_huggingface import HuggingFaceEmbeddings
+from sentence_transformers import CrossEncoder
 
 import tracing
 from llm import chat_model, text
+from index import bm25_path, tokenize
 
 logger = logging.getLogger(__name__)
 
@@ -44,17 +52,10 @@ embeddings = HuggingFaceEmbeddings(model_name=EMBEDDING_MODEL)
 collection = PersistentClient(path=VECTOR_DB_DIR).get_or_create_collection(collection_name())
 llm = chat_model(LLM_MODEL_ID)
 
-# Same model, named instance, used only for reranking. `with_structured_output`
-# wraps the model in a RunnableSequence, so a per-call `run_name` lands on the
-# SEQUENCE and the generation underneath falls back to the class name — a name
-# that says nothing about what the step does and changes if the provider is
-# swapped. Setting `name` on the instance labels the generation itself.
-#
-# Deliberately NOT the same string as the chain's `run_name`: Langfuse keys agent
-# graph nodes on name, so two observations sharing one name collapse into a single
-# ambiguous node. The chain is the step (`rerank-chunks`), this is the model call
-# inside it (`rank-candidates`).
-rerank_llm = chat_model(LLM_MODEL_ID, name="rank-candidates")
+# Local, free, query-aware reranker — see CROSS_ENCODER_MODEL in config.py. Loaded
+# once at import time like the embedding model; a multi-user service would need
+# injection instead of a module singleton.
+cross_encoder = CrossEncoder(CROSS_ENCODER_MODEL)
 
 # Separate client for query rewriting only — see REWRITE_MODEL_ID in config.py.
 # Deterministic because a search query is not a place for sampling: the same
@@ -205,9 +206,98 @@ Search query:"""
 
 # ─── Retrieve ───────────────────────────────────────────────────────────────
 
+# Loaded once at import time, like `embeddings`/`collection` above. Rebuilt by
+# index.py on every `python index.py` run; a long-lived process (app.py) must be
+# restarted to pick up a fresh index, exactly as it already must be for Chroma.
+with open(bm25_path(), "rb") as _f:
+    _bm25_index = pickle.load(_f)
+
+
+def _bm25_matches(where: dict | None) -> set[str] | None:
+    """Chunk ids passing `where`. None means "no filter, everything passes".
+
+    BM25 has no query-time filter like Chroma's `where`, so the same two filter
+    shapes classify_query ever produces (`domain`, `last_visit_date.$in`) are
+    applied here directly against the metadata BM25 was built from.
+    """
+    if not where:
+        return None
+    ids = _bm25_index["ids"]
+    metas = _bm25_index["metadatas"]
+    if "domain" in where:
+        return {i for i, m in zip(ids, metas) if m.get("domain") == where["domain"]}
+    if "last_visit_date" in where:
+        allowed = set(where["last_visit_date"]["$in"])
+        return {i for i, m in zip(ids, metas) if m.get("last_visit_date") in allowed}
+    return None  # An unrecognised filter shape degrades to unfiltered, like Chroma's fallback.
+
+
+def bm25_search(query: str, where: dict | None = None, k: int = RETRIEVAL_K) -> list[dict]:
+    """Lexical search. Higher score = more relevant (unlike cosine distance)."""
+    if not _bm25_index["ids"]:
+        return []
+
+    allowed = _bm25_matches(where)
+    scores = _bm25_index["bm25"].get_scores(tokenize(query))
+
+    ranked = sorted(
+        (
+            i for i in range(len(scores))
+            if scores[i] > 0 and (allowed is None or _bm25_index["ids"][i] in allowed)
+        ),
+        key=lambda i: scores[i],
+        reverse=True,
+    )[:k]
+    return [
+        {
+            "id": _bm25_index["ids"][i],
+            "text": _bm25_index["texts"][i],
+            "metadata": _bm25_index["metadatas"][i],
+            "bm25_score": round(float(scores[i]), 4),
+        }
+        for i in ranked
+    ]
+
+
+def reciprocal_rank_fusion(ranked_lists: list[list[dict]], k: int = RRF_K) -> list[dict]:
+    """Merge any number of ranked chunk lists into one, by RANK not by score.
+
+    RRF deliberately ignores the lists' own scores: cosine distance and a BM25
+    score are not on comparable scales, and ranking by a straight sum would let
+    whichever metric happens to have bigger numbers dominate. Each list only
+    contributes 1/(k + rank), so a chunk ranked #1 in either list counts far more
+    than one ranked #15, regardless of which signal found it.
+
+    Fields are merged per id — a chunk found by both the vector and BM25 passes,
+    or by both the original and rewritten query, keeps whichever `distance` and
+    `bm25_score` it was given by each list it appeared in.
+    """
+    rrf_score: dict[str, float] = {}
+    merged: dict[str, dict] = {}
+    for ranked in ranked_lists:
+        for rank, chunk in enumerate(ranked, 1):
+            cid = chunk["id"]
+            rrf_score[cid] = rrf_score.get(cid, 0.0) + 1 / (k + rank)
+            merged.setdefault(cid, {**chunk}).update(
+                {kk: v for kk, v in chunk.items() if kk in ("distance", "bm25_score")}
+            )
+
+    for cid, score in rrf_score.items():
+        merged[cid]["rrf_score"] = round(score, 6)
+    return sorted(merged.values(), key=lambda c: c["rrf_score"], reverse=True)
+
 
 def retrieve_chunks(query: str, where: dict | None = None, k: int = RETRIEVAL_K) -> list[dict]:
-    """Vector search with optional metadata filter. Lower distance = more similar."""
+    """Hybrid search: vector (semantic) + BM25 (lexical), fused by RRF.
+
+    Neither signal alone is enough. Vector search finds paraphrases and related
+    concepts but can rank a chunk low when it restates an exact term in different
+    words; BM25 finds exact terms (identifiers, product names, acronyms) but has
+    no notion of synonymy. Fusing both rankings catches what either alone misses.
+
+    Lower cosine distance = more similar; higher BM25 score = more relevant. RRF
+    sidesteps reconciling those scales by fusing on RANK, not on the raw scores.
+    """
     n = collection.count()
     if n == 0:
         logger.warning("Collection is empty. Run index.py first.")
@@ -233,82 +323,56 @@ def retrieve_chunks(query: str, where: dict | None = None, k: int = RETRIEVAL_K)
         kwargs.pop("where", None)
         results = collection.query(**kwargs)
 
-    if not results["documents"] or not results["documents"][0]:
-        return []
-
     # `id` is carried through even though the answer path never reads it: without
     # it a retrieved chunk cannot be traced back to the indexed unit, which makes
     # chunk-level evaluation impossible. Chroma always returns ids, so it is free.
-    return [
-        {"id": cid, "text": doc, "metadata": meta, "distance": dist}
-        for cid, doc, meta, dist in zip(
-            results["ids"][0],
-            results["documents"][0],
-            results["metadatas"][0],
-            results["distances"][0],
-        )
-    ]
+    vector_hits = (
+        [
+            {"id": cid, "text": doc, "metadata": meta, "distance": dist}
+            for cid, doc, meta, dist in zip(
+                results["ids"][0],
+                results["documents"][0],
+                results["metadatas"][0],
+                results["distances"][0],
+            )
+        ]
+        if results["documents"] and results["documents"][0]
+        else []
+    )
+
+    fused = reciprocal_rank_fusion([vector_hits, bm25_search(query, where, k)])
+    return fused[:k]
 
 
 # ─── Rerank ─────────────────────────────────────────────────────────────────
 
 
-class RankOrder(BaseModel):
-    order: list[int] = Field(description="Chunk numbers, most relevant first")
-
-
-@retry(wait=wait, stop=stop, reraise=True)
 def rerank_chunks(question: str, chunks: list[dict], rewritten: str = "") -> list[dict]:
-    """LLM precision filter on top of recall-optimised vector search.
+    """Local cross-encoder precision filter on top of recall-optimised hybrid retrieval.
 
-    Embedding similarity measures vector proximity; it cannot read. The LLM can
-    judge whether a chunk actually answers the question.
+    A bi-encoder (the embedding model) scores the query and a chunk SEPARATELY and
+    compares the two vectors; a cross-encoder reads them TOGETHER, so it can judge
+    whether a chunk actually answers the query rather than only how close their
+    vectors land. Same job an LLM reranker did, done by a small model built for
+    exactly this (query, passage) scoring task — no cost, no latency from a model
+    call, no dependency on LLM_PROVIDER.
 
-    Takes BOTH queries, because neither alone is sufficient at the precision
-    gate. On a follow-up ("what about that Docker one?") the user's own words are
-    uninterpretable without the conversation, so only the rewrite can be ranked
-    against. On a first turn the rewrite may have paraphrased away an exact term
-    the user remembered (a product name), so only the original carries it. This is
-    the LAST gate before the LLM — ranking against an uninterpretable query
-    scrambles chunks that retrieval got right.
-
-    The text-parsing fallback stays because structured output is a model
-    CAPABILITY, not a guarantee — many small local models have no tool calling.
-    Changing LLM_MODEL_ID should degrade quality, not crash.
+    Scored against `rewritten`, not the raw question, when a rewrite exists: the
+    cross-encoder has no conversation history, so a follow-up like "what about
+    that one?" is meaningless to it. The rewrite has already resolved such
+    references into a standalone query.
     """
     if len(chunks) <= RERANK_TOP_K:
         return chunks
 
-    listing = "".join(
-        f"\n--- CHUNK {i} ---\n{c['text'][:400]}\n" for i, c in enumerate(chunks, 1)
-    )
-    system = (
-        "You are a document relevance ranker. Given a question and numbered text "
-        "chunks, rank ALL chunk numbers from most relevant to least relevant. "
-        "Reply ONLY with the numbers in order, separated by commas."
-    )
-    asked = f"Question: {question}"
-    if rewritten and rewritten.lower() != question.lower():
-        asked += f"\nResolved search intent: {rewritten}"
-    user = f"{asked}\n{listing}\n\nRank all chunks (most → least):"
-    messages = [{"role": "system", "content": system}, {"role": "user", "content": user}]
+    query = rewritten or question
+    pairs = [(query, c["text"][:400]) for c in chunks]
+    scores = cross_encoder.predict(pairs)
 
-    cfg = {"callbacks": tracing.callbacks(), "run_name": "rerank-chunks"}
-    try:
-        order = rerank_llm.with_structured_output(RankOrder).invoke(messages, config=cfg).order
-    except Exception as e:
-        logger.warning(f"Structured rerank failed ({e}); parsing text")
-        order = [int(n) for n in re.findall(r"\d+", text(rerank_llm.invoke(messages, config=cfg)))]
-
-    reranked, seen = [], set()
-    for num in order:
-        idx = num - 1
-        if 0 <= idx < len(chunks) and idx not in seen:
-            reranked.append(chunks[idx])
-            seen.add(idx)
-    # Anything the model omitted keeps its original rank rather than vanishing.
-    reranked.extend(c for i, c in enumerate(chunks) if i not in seen)
-    return reranked[:RERANK_TOP_K]
+    ranked = sorted(zip(chunks, scores), key=lambda cs: cs[1], reverse=True)
+    for chunk, score in ranked:
+        chunk["rerank_score"] = round(float(score), 4)
+    return [c for c, _ in ranked[:RERANK_TOP_K]]
 
 
 # ─── Answer ─────────────────────────────────────────────────────────────────
@@ -472,22 +536,20 @@ def answer_question(
         with tracing.step(
             "retrieve-context", input={"query": intent["clean_query"], "rewritten": rewritten}
         ) as retrieval:
-            candidates = _traced_retrieve(
-                "retrieve-original", intent["clean_query"], where
-            ) + _traced_retrieve("retrieve-rewritten", rewritten, where)
+            original = _traced_retrieve("retrieve-original", intent["clean_query"], where)
+            rewritten_hits = _traced_retrieve("retrieve-rewritten", rewritten, where)
 
-            # Dedupe on text prefix, not id — the same chunk comes back from both
-            # queries with different distances.
-            seen, merged = set(), []
-            for chunk in candidates:
-                key = chunk["text"][:200]
-                if key not in seen:
-                    seen.add(key)
-                    merged.append(chunk)
-            logger.info(f"   {len(candidates)} retrieved → {len(merged)} unique")
+            # Fused by id, not a text-prefix dedup: the same chunk can legitimately
+            # come back from both queries with different distance/bm25/rrf scores,
+            # and RRF is also how each individual retrieve_chunks() call already
+            # merges its own vector + BM25 results, so this reuses one mechanism
+            # rather than two different ones for "two rankings of the same chunks".
+            merged = reciprocal_rank_fusion([original, rewritten_hits])
+            n_candidates = len(original) + len(rewritten_hits)
+            logger.info(f"   {n_candidates} retrieved → {len(merged)} unique")
             retrieval.update(
                 output={"n_unique": len(merged)},
-                metadata={"n_candidates": len(candidates), "n_duplicates": len(candidates) - len(merged)},
+                metadata={"n_candidates": n_candidates, "n_duplicates": n_candidates - len(merged)},
             )
 
         # Two ways to have nothing worth answering from, and only the first used to be
@@ -497,18 +559,21 @@ def answer_question(
         # Passing those on gives the LLM 8 confident-looking excerpts about the wrong
         # subject, which is how an unanswerable question gets a fluent wrong answer.
         #
+        # Gates on VECTOR distance only — a hybrid pool can contain BM25-only chunks
+        # with no `distance` at all, and those are excluded here, not treated as 0.
+        #
         # Typed `guardrail`, not `span`: it is a gate that can stop the pipeline, and
         # Langfuse treats guardrails as their own thing so refusal rate is filterable.
-        best = min((c["distance"] for c in merged), default=None)
+        best = min((d for c in merged if (d := c.get("distance")) is not None), default=None)
         with tracing.step("guard-relevance", as_type="guardrail", input={"best_distance": best}) as guard:
-            refused = not merged or best > MAX_MATCH_DISTANCE
+            refused = not merged or best is None or best > MAX_MATCH_DISTANCE
             guard.update(
                 output={"refused": refused},
                 metadata={"threshold": MAX_MATCH_DISTANCE, "n_candidates": len(merged)},
             )
         if refused:
             if merged:
-                logger.info(f"   best distance {best:.3f} > {MAX_MATCH_DISTANCE} — refusing")
+                logger.info(f"   best distance {best} > {MAX_MATCH_DISTANCE} — refusing")
             answer = (
                 "I couldn't find anything relevant in your browsing history. Try "
                 "rephrasing, or check that the index covers the period you mean."
@@ -518,7 +583,12 @@ def answer_question(
             trace.update(output={"answer": answer, "refused": True, "n_sources": 0})
             return answer, []
 
-        reranked = rerank_chunks(intent["clean_query"], merged, rewritten)
+        # Not an LLM generation any more (the reranker is a local cross-encoder), so
+        # this is wrapped as a plain span rather than relying on a callback handler
+        # to create the Langfuse observation.
+        with tracing.step("rerank-chunks", input={"n_candidates": len(merged)}) as rerank_span:
+            reranked = rerank_chunks(intent["clean_query"], merged, rewritten)
+            rerank_span.update(output={"n_kept": len(reranked)})
         answer = generate_answer(question, reranked, history)
         trace.update(
             output={"answer": answer, "refused": False, "n_sources": len(group_by_page(reranked))},
@@ -528,11 +598,12 @@ def answer_question(
 
 
 def _traced_retrieve(name: str, query: str, where: dict | None) -> list[dict]:
-    """One `retriever` observation around a vector search.
+    """One `retriever` observation around a hybrid search.
 
-    Records the distances, not just the count. "Which chunks came back" is only half
-    the question when debugging a bad answer — how CLOSE they were is what tells you
-    whether retrieval was weak or the generator ignored good context.
+    Records every score the chunk carries, not just the count. "Which chunks came
+    back" is only half the question when debugging a bad answer — which signal(s)
+    surfaced each one, and how strongly, is what tells you whether retrieval was
+    weak or the generator ignored good context.
     """
     with tracing.step(name, as_type="retriever") as span:
         chunks = retrieve_chunks(query, where)
@@ -542,7 +613,9 @@ def _traced_retrieve(name: str, query: str, where: dict | None) -> list[dict]:
                 {
                     "title": c["metadata"].get("title", "")[:80],
                     "url": c["metadata"].get("url", ""),
-                    "distance": round(c["distance"], 4),
+                    "distance": c.get("distance"),
+                    "bm25_score": c.get("bm25_score"),
+                    "rrf_score": c.get("rrf_score"),
                 }
                 for c in chunks
             ],

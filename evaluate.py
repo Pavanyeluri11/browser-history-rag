@@ -211,10 +211,10 @@ def leak_score(question: str, source_text: str) -> float:
     1. Unigrams over a 10,000-word page saturate. Almost any common word appears
        somewhere in a long document, so the metric largely measured page length.
     2. Word overlap cannot separate avoidable leak from irreducible anchor. You
-       cannot ask about the Skilled Worker visa without naming it — that shared
+       cannot ask about Kubernetes autoscaling without naming it — that shared
        vocabulary is what makes the question ANSWERABLE, not what makes it
-       circular. Reusing the phrase "salary thresholds for skilled worker visas"
-       is the leak; "visa" and "salary" appearing separately is not.
+       circular. Reusing the phrase "horizontal pod autoscaler thresholds" is the
+       leak; "kubernetes" and "scaling" appearing separately is not.
 
     So: distinctive phrase reuse is the thing that makes embedding retrieval
     trivial, and a bigram is the smallest unit that captures it.

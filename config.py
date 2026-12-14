@@ -200,9 +200,21 @@ REWRITE_MODEL_ID = os.getenv("REWRITE_MODEL_ID") or JUDGE_MODEL_ID
 # ─── Retrieval ──────────────────────────────────────────────────────────────
 
 RETRIEVAL_K = int(os.getenv("RETRIEVAL_K", "20"))  # cast wide, rerank is the filter
-RERANK_TOP_K = int(os.getenv("RERANK_TOP_K", "8"))  # what the LLM actually sees
+RERANK_TOP_K = int(os.getenv("RERANK_TOP_K", "8"))  # what the cross-encoder keeps
 
-# Cosine distance above which the BEST match counts as "nothing found".
+# Reciprocal Rank Fusion constant: score[chunk] += 1 / (RRF_K + rank). Used to merge
+# the vector and BM25 rankings for one query, and again to merge the two queries
+# (original + rewritten). 60 is the standard value from the original RRF paper and
+# is not sensitive — it only controls how much a #1 ranking outweighs a #2.
+RRF_K = int(os.getenv("RRF_K", "60"))
+
+# Local, free, query-aware precision filter on top of hybrid retrieval. Unlike an
+# embedding, a cross-encoder reads the query and the chunk TOGETHER, so it can
+# judge relevance rather than only vector proximity — same job an LLM reranker did,
+# without a model call, a cost, or a dependency on LLM_PROVIDER.
+CROSS_ENCODER_MODEL = os.getenv("CROSS_ENCODER_MODEL", "cross-encoder/ms-marco-MiniLM-L-6-v2")
+
+# Cosine distance above which the BEST VECTOR match counts as "nothing found".
 #
 # Without this the "no results" branch in rag.py is dead code: kNN always returns k
 # neighbours, however far away they are, so an out-of-corpus question still arrives
@@ -210,9 +222,12 @@ RERANK_TOP_K = int(os.getenv("RERANK_TOP_K", "8"))  # what the LLM actually sees
 # distance was ~0.2-0.37 for in-corpus questions and ~0.68-0.8 for out-of-corpus
 # ones. 0.60 sits in the empty band between them.
 #
-# Gates on the best match only, not per chunk: pruning every chunk over the
-# threshold would drop the weaker sections that multi-chunk questions need. This
-# decides "is anything here at all", which is a different question from ranking.
+# Gates on the best VECTOR distance only — not on BM25 or RRF scores, which have no
+# comparable bounded scale to set a cutoff on, and not per chunk: pruning every
+# chunk over the threshold would drop the weaker sections that multi-chunk
+# questions need. This decides "is anything here at all", a different question
+# from ranking, and a hybrid pool can contain BM25-only chunks with no distance at
+# all — those are excluded from the "best" computation, not treated as 0.
 #
 # Index-specific. Re-measure on your own index, and after changing EMBEDDING_MODEL.
 MAX_MATCH_DISTANCE = float(os.getenv("MAX_MATCH_DISTANCE", "0.60"))

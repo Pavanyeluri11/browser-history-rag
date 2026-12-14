@@ -4,7 +4,7 @@ Ask questions about pages you have actually read. The answers come from the text
 those pages and cite the URL they came from.
 
 ```
-browser history (SQLite) → filter → scrape → chunk → embed → ChromaDB → retrieve → rerank → answer
+browser history (SQLite) → filter → scrape → chunk → embed → ChromaDB + BM25 → hybrid retrieve → cross-encoder rerank → answer
 ```
 
 Everything runs locally except the chat model. With the default Ollama provider,
@@ -103,7 +103,7 @@ because the database is copied before it is read.
 
 The pipeline uses three model roles:
 
-- `LLM_MODEL_ID` writes answers and reranks retrieved chunks.
+- `LLM_MODEL_ID` writes the final answer.
 - `REWRITE_MODEL_ID` rewrites the question into a search query. It defaults to the
   judge model, because a rewrite must follow "do not carry over the previous topic",
   and small models often don't.
@@ -111,15 +111,40 @@ The pipeline uses three model roles:
 
 Leave them blank to use the provider defaults set in `config.py`.
 
-Embeddings always run locally with `all-MiniLM-L6-v2` and cost nothing.
+Embeddings and reranking always run locally (`all-MiniLM-L6-v2` for embeddings,
+`cross-encoder/ms-marco-MiniLM-L-6-v2` for reranking) and cost nothing.
 
 ### Retrieval
 
+Search is **hybrid**: every query runs against both the vector index (semantic,
+catches paraphrases) and a BM25 lexical index (catches exact terms — identifiers,
+product names, acronyms — that an embedding can blur past). The two rankings are
+merged by **Reciprocal Rank Fusion (RRF)**, which combines them by rank rather than
+by raw score, since cosine distance and a BM25 score aren't on comparable scales.
+RRF is used twice: once inside each `retrieve_chunks()` call to fuse vector + BM25,
+and again to fuse the two queries (your words + the LLM's rewrite).
+
+The merged candidates are then reranked by a local **cross-encoder** (`sentence-
+transformers`, default `cross-encoder/ms-marco-MiniLM-L-6-v2`) — a small model that
+reads the query and a chunk together to judge relevance, rather than only comparing
+two separately-computed vectors. This runs for free, with no LLM call and no
+dependency on `LLM_PROVIDER`.
+
+| Variable | Meaning |
+|---|---|
+| `RETRIEVAL_K` | How many chunks each retrieval pass pulls (default 20) |
+| `RERANK_TOP_K` | How many chunks the cross-encoder keeps for the answer (default 8) |
+| `RRF_K` | Reciprocal Rank Fusion constant (default 60, the standard value — rarely needs changing) |
+| `CROSS_ENCODER_MODEL` | Local reranking model (default `cross-encoder/ms-marco-MiniLM-L-6-v2`) |
+| `MAX_MATCH_DISTANCE` | See below |
+
 `MAX_MATCH_DISTANCE` (default 0.60) is the cosine distance above which the closest
 chunk counts as "nothing found". A question about something you never read is then
-refused before any LLM call. The right value depends on your index. Ask a few
-questions that should match and a few that shouldn't, check the distances in the log
-or in a trace, and set the value in the gap between them.
+refused before any LLM call. This gates on the **vector** distance only — a hybrid
+pool can contain BM25-only chunks with no distance at all, and those don't count
+toward "nothing found". The right value depends on your index. Ask a few questions
+that should match and a few that shouldn't, check the distances in the log or in a
+trace, and set the value in the gap between them.
 
 `HISTORY_TURNS` counts **messages**, not exchanges, and must stay even.
 
@@ -192,11 +217,10 @@ answer-question            span
 ├── classify-intent        span        regex → temporal / domain / topical filters
 ├── rewrite-query          generation
 ├── retrieve-context       span
-│   ├── retrieve-original  retriever   chunks + cosine distances
+│   ├── retrieve-original  retriever   hybrid: vector distance + BM25 + RRF score
 │   └── retrieve-rewritten retriever
-├── guard-relevance        guardrail   best distance vs threshold
-├── rerank-chunks          chain
-│   └── rank-candidates    generation
+├── guard-relevance        guardrail   best VECTOR distance vs threshold
+├── rerank-chunks          span        local cross-encoder, no model call
 └── generate-answer        generation
 ```
 
@@ -218,16 +242,11 @@ context when you ask a question. Use `ollama` to keep everything local.
 | `llm.py` | chat model for the chosen provider |
 | `history.py` | browser SQLite → filter → canonicalise → dedupe, plus JSONL helpers |
 | `scrape.py` | fetch pages and extract article text, with categorised failures |
-| `index.py` | dedupe → chunk → embed → ChromaDB |
-| `rag.py` | classify → rewrite → retrieve ×2 → relevance gate → rerank → answer |
+| `index.py` | dedupe → chunk → embed → ChromaDB, plus a BM25 lexical index |
+| `rag.py` | classify → rewrite → hybrid retrieve ×2 (vector + BM25, RRF-fused) → relevance gate → cross-encoder rerank → answer |
 | `tracing.py` | Langfuse tracing. Does nothing when the keys are absent |
 | `app.py` | Gradio chat UI |
 | `evaluate.py` | test data, retrieval and answer metrics, page inventory |
 
 The offline steps (`history`, `scrape`, `index`) write to disk and never call the chat
 model. The online steps (`rag`, `app`) call the model and never write to disk.
-
-### Behind a corporate proxy
-
-If HTTPS requests fail with certificate errors, `pip install truststore`.
-`config.py` then uses the operating system's certificate store.

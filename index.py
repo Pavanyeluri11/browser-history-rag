@@ -1,10 +1,11 @@
-"""Stage 3 — pages → dedupe → chunk → embed → ChromaDB.
+"""Stage 3 — pages → dedupe → chunk → embed → ChromaDB + BM25.
 
     python index.py
 
 Flow: load scraped pages → dedupe (url + content) → split into chunks with a
-context header → embed locally → store in Chroma. Full rebuild every run, not
-incremental.
+context header → embed locally → store in Chroma, and build a BM25 lexical
+index over the same chunks for hybrid retrieval (see rag.py). Full rebuild
+every run, not incremental.
 """
 
 # ⚠ config first — truststore ordering. Prophylactic here (nothing in this module
@@ -19,13 +20,17 @@ from config import (  # noqa: E402
     CHUNK_OVERLAP,
 )
 
+import re
+import pickle
 import hashlib
 import logging
+from pathlib import Path
 from datetime import datetime
 
 from chromadb import PersistentClient
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 from langchain_huggingface import HuggingFaceEmbeddings
+from rank_bm25 import BM25Okapi
 from tqdm import tqdm
 
 from history import Drop, load_jsonl, save_jsonl, dedupe_by_canonical, dedupe_by_key
@@ -124,6 +129,45 @@ def chunk_pages(pages: list[dict]) -> list[dict]:
 # ─── Embed & store ──────────────────────────────────────────────────────────
 
 
+def bm25_path() -> Path:
+    """Named after collection_name(), same reasoning as the Chroma collection name:
+    changing CHUNK_SIZE or EMBEDDING_MODEL must invalidate the lexical index too,
+    not silently search stale chunks alongside fresh vectors.
+    """
+    return Path(VECTOR_DB_DIR) / f"bm25_{collection_name()}.pkl"
+
+
+def tokenize(text: str) -> list[str]:
+    """Lowercase word tokens. Deliberately simple — BM25's job here is to catch exact
+    terms an embedding can blur past (identifiers, product names, acronyms); a
+    stemmer or stopword list would start trading that precision away.
+
+    Shared with rag.py: the query must be tokenized the same way the corpus was,
+    or BM25 scores nothing.
+    """
+    return re.findall(r"\b\w+\b", text.lower())
+
+
+def build_bm25(chunks: list[dict]) -> int:
+    """BM25 over the SAME chunk text that gets embedded (header + body), so a term
+    in the context header ("From ... on domain.com") is searchable by either path,
+    exactly as it already is for vector search.
+    """
+    tokenized = [tokenize(c["text"]) for c in chunks]
+    index = {
+        "ids": [c["id"] for c in chunks],
+        "texts": [c["text"] for c in chunks],
+        "metadatas": [c["metadata"] for c in chunks],
+        "bm25": BM25Okapi(tokenized),
+    }
+    path = bm25_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "wb") as f:
+        pickle.dump(index, f)
+    logger.info(f"BM25 index: {len(chunks)} chunks → {path.name}")
+    return len(chunks)
+
+
 def store(chunks: list[dict], batch_size: int = 200) -> int:
     name = collection_name()
     embeddings = HuggingFaceEmbeddings(model_name=EMBEDDING_MODEL)
@@ -155,19 +199,25 @@ def store(chunks: list[dict], batch_size: int = 200) -> int:
 
 
 def build_index(pages: list[dict] | None = None) -> dict:
-    """dedupe → chunk → embed → store. Returns stats."""
+    """dedupe → chunk → embed → store (Chroma) + build (BM25). Returns stats."""
     if pages is None:
         pages = load_jsonl(SCRAPED_FILE)
         if not pages:
             logger.error("No scraped pages. Run scrape.py first.")
-            return {"pages_in": 0, "pages": 0, "chunks": 0, "stored": 0}
+            return {"pages_in": 0, "pages": 0, "chunks": 0, "stored": 0, "bm25": 0}
 
     n_in = len(pages)
     # Dedupe BEFORE chunking: chunk IDs derive from the url, so two variants of
     # one page each produce their own ID set and neither overwrites the other.
     pages = _dedupe(pages)
     chunks = chunk_pages(pages)
-    return {"pages_in": n_in, "pages": len(pages), "chunks": len(chunks), "stored": store(chunks)}
+    return {
+        "pages_in": n_in,
+        "pages": len(pages),
+        "chunks": len(chunks),
+        "stored": store(chunks),
+        "bm25": build_bm25(chunks),
+    }
 
 
 if __name__ == "__main__":
@@ -176,6 +226,7 @@ if __name__ == "__main__":
     print(f"   Pages in:     {s['pages_in']}")
     print(f"   After dedupe: {s['pages']}")
     print(f"   Chunks:       {s['chunks']}")
-    print(f"   Stored:       {s['stored']}")
+    print(f"   Stored (vector): {s['stored']}")
+    print(f"   Stored (BM25):   {s['bm25']}")
     if s["pages_in"] != s["pages"]:
         print(f"   Duplicates → {DEDUPE_AUDIT_FILE.name}")
